@@ -19,8 +19,11 @@
 
 #include "ascendc/host_api/tiling/template_argument.h"
 
-ASCENDC_TPL_ARGS_DECL(BlendFaceBgPartTwo, ASCENDC_TPL_UINT_DECL(BUFFER_MODE, 8, ASCENDC_TPL_UI_LIST, 0, 1));
+// 缓冲模式：host tiling 无条件下发 BUFFER_MODE=1（双缓冲）；0（单缓冲）无下发路径——空 tensor 由
+// tiling 置 blockDim=1 空跑且仍用双缓冲，不存在以单缓冲承载空 tensor 的场景。
+// 声明/选择均收敛为 {1}：不生成不可达的 0 变体；TilingKey 编码取列表下标：值 1→key 0。
+ASCENDC_TPL_ARGS_DECL(BlendFaceBgPartTwo, ASCENDC_TPL_UINT_DECL(BUFFER_MODE, 8, ASCENDC_TPL_UI_LIST, 1));
 
-ASCENDC_TPL_SEL(ASCENDC_TPL_ARGS_SEL(ASCENDC_TPL_UINT_SEL(BUFFER_MODE, ASCENDC_TPL_UI_LIST, 0, 1)), );
+ASCENDC_TPL_SEL(ASCENDC_TPL_ARGS_SEL(ASCENDC_TPL_UINT_SEL(BUFFER_MODE, ASCENDC_TPL_UI_LIST, 1)), );
 
 #endif // OPS_BLEND_FACE_BG_PART_TWO_TILING_KEY_H_

@@ -11,9 +11,19 @@
 /*!
  * \file blend_face_bg_part_two_tiling.cpp
  * \brief BlendFaceBgPartTwo arch35 host tiling 实现。
+ *
+ * 输入合法性规则：
+ *   - dtype：由算子原型与本层 0.0 校验（acc_face/acc_mask/max_mask 恒 FLOAT，bg_img ∈ {FLOAT, UINT8}）；
+ *   - rank：四输入 origin shape 均须为 rank=3（H,W,C）；
+ *   - shape 一致性：四输入 origin shape 须完全一致（rank 与逐维相等，含空 tensor）；
+ *   - epsilon：不做值域校验（负值/NaN 直接透传参与公式）；
+ *   - 空 tensor：任一维为 0（且四输入 origin shape 一致）走空 tiling 短路
+ *     （blockDim=1、tiling 清零、TilingKey 双缓冲、kernel 空跑）；
+ *   - 负维（动态占位未解析）与非空 shape 乘积溢出仍拒绝。
  */
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 
 #include "register/op_def_registry.h"
@@ -91,11 +101,8 @@ static ge::graphStatus BlendFaceBgPartTwoTilingFunc(gert::TilingContext* context
 {
     OP_LOGI(context->GetNodeName(), "Enter BlendFaceBgPartTwoTilingFunc");
 
-    // 0) 拦截防线（前置至平台信息之前，确保 tiling 被调用时第一时间拦截）
-    //    GEIR 通路中 CANN 框架不调用自定义 InferShape/VerifyFunc，tiling 是唯一算子侧防线。
-    //    框架会将所有输入的 storage_shape 归一化为 acc_face shape，
-    //    导致 GetStorageShape() 无法检测 shape 不一致；此处改用 GetOriginShape() 获取
-    //    用户构建图时指定的原始 shape 进行校验。
+    // 0) 输入校验与展平元素总数；校验顺序：dtype → 四输入 rank=3 → 四输入 origin shape 一致性 →
+    //    空 tensor/负维/乘积溢出；epsilon 值域不做 host 侧拦截。
     auto accFaceShape = context->GetInputShape(kInputAccFaceIdx);
     OP_CHECK_NULL_WITH_CONTEXT(context, accFaceShape);
     const auto& accFaceOrigin = accFaceShape->GetOriginShape();
@@ -126,23 +133,24 @@ static ge::graphStatus BlendFaceBgPartTwoTilingFunc(gert::TilingContext* context
         }
     }
 
-    // 0.1) rank=3 校验
-    OP_CHECK_IF(accFaceOrigin.GetDimNum() != kExpectRank,
-                OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(context->GetNodeName(), "acc_face",
-                                                         std::to_string(accFaceOrigin.GetDimNum()).c_str(),
-                                                         "acc_face rank must be 3 (H,W,C)"),
-                return ge::GRAPH_FAILED);
-
-    // 0.2) 空 tensor 拦截（逐维检查 origin shape，任意 dim==0 即拒绝）
-    for (size_t d = 0; d < accFaceOrigin.GetDimNum(); ++d) {
-        OP_CHECK_IF(
-            accFaceOrigin.GetDim(d) == 0,
-            OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(context->GetNodeName(), "acc_face", std::to_string(d).c_str(),
-                                                     "acc_face origin dim=0, empty tensor is not supported"),
-            return ge::GRAPH_FAILED);
+    // 0.1) rank=3 校验（四输入 origin shape 逐一校验）
+    {
+        const size_t kRankIdxes[] = {kInputAccFaceIdx, kInputAccMaskIdx, kInputMaxMaskIdx, kInputBgImgIdx};
+        const char* kRankNames[] = {"acc_face", "acc_mask", "max_mask", "bg_img"};
+        for (size_t i = 0; i < 4; ++i) {
+            auto inputShape = context->GetInputShape(kRankIdxes[i]);
+            OP_CHECK_NULL_WITH_CONTEXT(context, inputShape);
+            const auto& origin = inputShape->GetOriginShape();
+            OP_CHECK_IF(origin.GetDimNum() != kExpectRank,
+                        OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(context->GetNodeName(), kRankNames[i],
+                                                                 std::to_string(origin.GetDimNum()).c_str(),
+                                                                 "rank must be 3 (H,W,C)"),
+                        return ge::GRAPH_FAILED);
+        }
     }
 
-    // 0.3) 四输入 shape 一致性校验（逐维比较 origin shape，防框架 storage shape 归一化绕过）
+    // 0.3) 四输入 shape 一致性校验（逐维比较 origin shape，防框架 storage shape 归一化绕过；
+    //      要求 rank 与逐维完全一致，不引入广播/左补 1）
     {
         const size_t kOtherIdxes[] = {kInputAccMaskIdx, kInputMaxMaskIdx, kInputBgImgIdx};
         const char* kOtherNames[] = {"acc_mask", "max_mask", "bg_img"};
@@ -170,16 +178,41 @@ static ge::graphStatus BlendFaceBgPartTwoTilingFunc(gert::TilingContext* context
         }
     }
 
+    // 0.4) shape 维度扫描与展平元素总数（四输入 origin shape 已一致，以 acc_face 为准）
+    //      先显式全维零扫描判空 tensor：任一维为 0 即空 tensor，不依赖 GetShapeSize() 的
+    //      溢出处理顺序（乘法溢出守卫在后续操作数可为 0 时不健全）。
+    //      负维（动态占位未解析）直接拒绝；非空 shape 再逐维无溢出乘法求 dim0，
+    //      乘积超出 int64 范围时拒绝。
+    bool isEmptyTensor = false;
+    for (size_t d = 0; d < accFaceOrigin.GetDimNum(); ++d) {
+        int64_t dim = accFaceOrigin.GetDim(d);
+        OP_CHECK_IF(dim < 0,
+                    OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(context->GetNodeName(), "acc_face",
+                                                             std::to_string(dim).c_str(), "acc_face dim must be >= 0"),
+                    return ge::GRAPH_FAILED);
+        if (dim == 0) {
+            isEmptyTensor = true;
+        }
+    }
+    int64_t dim0 = 0;
+    if (!isEmptyTensor) {
+        dim0 = 1;
+        for (size_t d = 0; d < accFaceOrigin.GetDimNum(); ++d) {
+            int64_t dim = accFaceOrigin.GetDim(d);
+            OP_CHECK_IF(dim != 0 && dim0 > INT64_MAX / dim,
+                        OP_LOGE_FOR_INVALID_SHAPESIZE_WITH_REASON(context->GetNodeName(), "acc_face",
+                                                                  std::to_string(dim).c_str(),
+                                                                  "acc_face shape size H*W*C exceeds INT64_MAX"),
+                        return ge::GRAPH_FAILED);
+            dim0 *= dim;
+        }
+    }
+
     // 1) 平台运行信息（核数 / UB，运行时获取，禁止硬编码）
     uint64_t ubSize = 0;
     int64_t availableCoreNum = 0;
     OP_CHECK_IF(GetPlatformInfo(context, &ubSize, &availableCoreNum) != ge::GRAPH_SUCCESS,
                 OP_LOGE(context, "GetPlatformInfo error"), return ge::GRAPH_FAILED);
-
-    // 2) shape：四输入同 shape，展平 dim0 = H*W*C（以 acc_face 为准）
-    auto accFace = context->GetInputShape(kInputAccFaceIdx);
-    OP_CHECK_NULL_WITH_CONTEXT(context, accFace);
-    int64_t dim0 = accFace->GetStorageShape().GetShapeSize();
 
     // 2.1) bg_img dtype：据此选择 TilingKey 分支参数（bufferDivisor / minDtypeBits）
     auto bgImgDesc = context->GetInputDesc(kInputBgImgIdx);
@@ -190,13 +223,6 @@ static ge::graphStatus BlendFaceBgPartTwoTilingFunc(gert::TilingContext* context
     // KEY_FP32 ：minDtypeBits=32，bufferDivisor=40。
     int64_t minDtypeBits = isBgUint8 ? (UINT8_BYTES * 8) : (FP32_BYTES * 8);
     int64_t bufferDivisor = isBgUint8 ? BUFFER_DIVISOR_UINT8 : BUFFER_DIVISOR_FP32;
-
-    // 2.2) epsilon 值域校验（必须 >= 0）
-    float epsilonVal = GetEpsilonAttr(context);
-    OP_CHECK_IF(epsilonVal < 0.0f,
-                OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "epsilon",
-                                                      std::to_string(epsilonVal).c_str(), "epsilon must be >= 0"),
-                return ge::GRAPH_FAILED);
 
     // 3) workspace（即使为 0 也须声明 slot）
     OP_CHECK_IF(GetWorkspaceSize(context) != ge::GRAPH_SUCCESS, OP_LOGE(context, "GetWorkspaceSize error"),
@@ -209,8 +235,25 @@ static ge::graphStatus BlendFaceBgPartTwoTilingFunc(gert::TilingContext* context
                 OP_LOGE(context, "Failed to set tiling data"), return ge::GRAPH_FAILED);
     tiling->epsilon = GetEpsilonAttr(context);
 
+    // 4.1) 空 tensor 短路：任一维为 0 时输出同 shape 空 tensor。
+    //      isEmptyTensor 来自 0.4 的显式全维零扫描，不依赖 GetShapeSize() 的溢出行为；
+    //      非空 shape 的乘积溢出已在 0.4 拒绝，不进入本分支。
+    //      blockDim=1、tiling 数据保持清零（dim0/blockFormer/blockNum/ubFormer/loop/tail 均为 0），
+    //      kernel Init 得 blockLength_=0，Process() 直接返回（空跑）。
+    uint64_t useDoubleBuffer = 1;
+    if (isEmptyTensor) {
+        context->SetBlockDim(1);
+        // 空 tensor 仍按双缓冲变体下发（TPL 声明/选择仅 {1}），避免运行期 kernel 查找失败
+        ASCENDC_TPL_SEL_PARAM(context, useDoubleBuffer);
+        OP_LOGD(context, "BlendFaceBgPartTwo tiling: empty tensor, blockDim=1, no-op, bgUint8=%d, eps=%e",
+                static_cast<int>(isBgUint8), tiling->epsilon);
+        return ge::GRAPH_SUCCESS;
+    }
+
     // 5) 多核切分（每核至少 4KB，blockFormer 512 元素对齐）
-    int64_t coreNum = CeilDiv(dim0 * minDtypeBits, MIN_TILING_BITS);
+    // minDtypeBits ∈ {8, 32} 均整除 MIN_TILING_BITS：按每核最小元素数换算，避免 dim0*minDtypeBits 乘法溢出 int64
+    int64_t elemsPerCore = MIN_TILING_BITS / minDtypeBits;
+    int64_t coreNum = CeilDiv(dim0, elemsPerCore);
     coreNum = std::min(coreNum, availableCoreNum);
     if (coreNum < 1) {
         coreNum = 1;
@@ -251,8 +294,8 @@ static ge::graphStatus BlendFaceBgPartTwoTilingFunc(gert::TilingContext* context
     // blockDim = 实际使用的 block 数（每 block 一核）
     context->SetBlockDim(static_cast<uint32_t>(blockNum));
 
-    // 8) TilingKey：数据量足够时启用双缓冲
-    uint64_t useDoubleBuffer = 1;
+    // 8) TilingKey：恒启用双缓冲（BUFFER_MODE=1；TPL 声明/选择 {1}，单缓冲无下发路径），
+    //    TilingKey 编码取列表下标=0
     ASCENDC_TPL_SEL_PARAM(context, useDoubleBuffer);
     OP_LOGD(context,
             "BlendFaceBgPartTwo tiling: bgUint8=%d, bufferDivisor=%ld, dim0=%ld, coreNum=%ld, "

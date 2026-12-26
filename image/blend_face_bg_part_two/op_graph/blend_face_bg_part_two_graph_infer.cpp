@@ -14,14 +14,18 @@
  * \file blend_face_bg_part_two_graph_infer.cpp
  * \brief BlendFaceBgPartTwo operator graph infer + verify
  *
- * VerifyFunc: GEIR 通路图编译阶段防线（早于 InferShape/Tiling），校验
- *   四输入 dtype、rank=3（unknown-rank 豁免）、epsilon>=0；空 tensor 与四输入 shape 一致性由 Tiling 层校验。
+ * VerifyFunc: GEIR 通路图执行前形状/类型推导阶段的算子侧校验——校验四输入 dtype 组合
+ *   （acc_face/acc_mask/max_mask 为 FLOAT，bg_img 为 FLOAT 或 UINT8）与四输入 rank=3
+ *   （H,W,C；单元素 [-2] 的 unknown-rank 豁免）；不校验四输入 shape 一致性与 epsilon
+ *   值域（负值/NaN 按公式参与）；四输入 shape 一致性由 Tiling 层校验。
+ *   InferDataType: 输出 fused_img dtype 固定 FLOAT。
  */
 
 #include "register/op_impl_registry.h"
 #include "graph/operator_reg.h"
 #include "graph/types.h"
 #include "graph/tensor.h"
+#include "graph/utils/type_utils.h"
 #include "log/log.h"
 #include "blend_face_bg_part_two_proto.h"
 
@@ -29,7 +33,15 @@ namespace ops {
 using namespace ge;
 
 static constexpr size_t kExpectRank = 3;
-static constexpr float DEFAULT_EPSILON = 1e-12f;
+static constexpr int64_t kUnknownRankDim = -2;
+
+// ge::Shape 的 GetDimNum() 对 unknown rank（单元素 [-2]）与 rank-0 标量均返回 0；
+// GetDims() 保留原始维度列表：unknown rank 为单元素 {-2}，标量为空列表。
+static bool IsUnknownRank(const Shape& shape)
+{
+    const auto dims = shape.GetDims();
+    return dims.size() == 1 && dims[0] == kUnknownRankDim;
+}
 
 static graphStatus Verify4BlendFaceBgPartTwo(Operator& op)
 {
@@ -44,45 +56,45 @@ static graphStatus Verify4BlendFaceBgPartTwo(Operator& op)
     DataType maxMaskDt = maxMaskDesc.GetDataType();
     DataType bgImgDt = bgImgDesc.GetDataType();
 
-    if (accFaceDt != DT_FLOAT || accMaskDt != DT_FLOAT || maxMaskDt != DT_FLOAT) {
-        OP_LOGE("BlendFaceBgPartTwo",
-                "acc_face/acc_mask/max_mask must be FLOAT, got acc_face=%d acc_mask=%d max_mask=%d",
-                static_cast<int>(accFaceDt), static_cast<int>(accMaskDt), static_cast<int>(maxMaskDt));
-        return GRAPH_FAILED;
+    const DataType fp32Dtypes[] = {accFaceDt, accMaskDt, maxMaskDt};
+    const char* fp32Names[] = {"acc_face", "acc_mask", "max_mask"};
+    for (size_t i = 0; i < 3; ++i) {
+        if (fp32Dtypes[i] != DT_FLOAT) {
+            OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON("BlendFaceBgPartTwo", fp32Names[i],
+                                                  ge::TypeUtils::DataTypeToSerialString(fp32Dtypes[i]).c_str(),
+                                                  "dtype must be FLOAT");
+            return GRAPH_FAILED;
+        }
     }
     if (bgImgDt != DT_FLOAT && bgImgDt != DT_UINT8) {
-        OP_LOGE("BlendFaceBgPartTwo", "bg_img must be FLOAT or UINT8, got=%d", static_cast<int>(bgImgDt));
+        OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON("BlendFaceBgPartTwo", "bg_img",
+                                              ge::TypeUtils::DataTypeToSerialString(bgImgDt).c_str(),
+                                              "dtype must be FLOAT or UINT8");
         return GRAPH_FAILED;
     }
 
-    // ---- 2) rank=3 校验（unknown-rank 豁免：动态 shape 语义，
-    //      编译期未收敛的 unknown-rank 交由运行期 infershape/tiling 处理，不在 Verify 层拦死） ----
-    Shape accFaceShape = accFaceDesc.GetShape();
-    const std::vector<int64_t> accFaceDims = accFaceShape.GetDims();
-    if (accFaceDims == UNKNOWN_RANK) {
-        OP_LOGD("BlendFaceBgPartTwo", "acc_face is unknown rank, skip shape validation at verify stage");
-        return GRAPH_SUCCESS;
-    }
-    size_t rank = accFaceShape.GetDimNum();
-    if (rank != kExpectRank) {
-        OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON("BlendFaceBgPartTwo", "acc_face", std::to_string(rank).c_str(),
-                                                 "acc_face rank must be 3 (H,W,C)");
-        return GRAPH_FAILED;
-    }
-
-    // ---- 3) epsilon 属性值域校验（>=0） ----
-    float32_t epsilon = DEFAULT_EPSILON;
-    (void)op.GetAttr("epsilon", epsilon);
-    if (epsilon < 0.0f) {
-        OP_LOGE("BlendFaceBgPartTwo", "epsilon must be >= 0, got=%f", epsilon);
-        return GRAPH_FAILED;
+    // ---- 2) rank=3 校验（四输入逐一校验；unknown-rank 单元素 [-2] 豁免） ----
+    const char* inputNames[] = {"acc_face", "acc_mask", "max_mask", "bg_img"};
+    Shape inputShapes[] = {accFaceDesc.GetShape(), accMaskDesc.GetShape(), maxMaskDesc.GetShape(),
+                           bgImgDesc.GetShape()};
+    for (size_t i = 0; i < 4; ++i) {
+        if (IsUnknownRank(inputShapes[i])) {
+            OP_LOGD("BlendFaceBgPartTwo", "VerifyFunc: %s unknown rank (-2), skip rank check", inputNames[i]);
+            continue;
+        }
+        size_t rank = inputShapes[i].GetDimNum();
+        if (rank != kExpectRank) {
+            OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON("BlendFaceBgPartTwo", inputNames[i], std::to_string(rank).c_str(),
+                                                     "rank must be 3 (H,W,C)");
+            return GRAPH_FAILED;
+        }
     }
 
-    OP_LOGD("BlendFaceBgPartTwo", "VerifyFunc passed: rank=3, dtype valid, epsilon=%f", epsilon);
+    OP_LOGD("BlendFaceBgPartTwo", "VerifyFunc passed: dtype valid, rank valid");
     return GRAPH_SUCCESS;
 }
 
-// 注册 VerifyFunc（图编译阶段调用，早于 InferShape 和 Tiling）
+// 注册 VerifyFunc（图执行前 InferShapePass 内调用：先 Verify，再 InferShape；早于 Tiling）
 VERIFY_FUNC_REG(BlendFaceBgPartTwo, Verify4BlendFaceBgPartTwo);
 
 // 输出 dtype 固定 float32（不随 bg_img dtype 变化）

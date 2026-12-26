@@ -16,7 +16,8 @@
  *
  * 模板参数：
  *   - BG_T:        bg_img 数据类型（float → KEY_FP32 直算；uint8_t → KEY_UINT8 两级 Cast）
- *   - BUFFER_MODE: 缓冲模式（0=单缓冲, 1=双缓冲）
+ *   - BUFFER_MODE: 缓冲模式（当前 TilingKey 恒下发 1=双缓冲；0=单缓冲无下发路径，
+ *                  空 tensor 由 tiling 置 blockDim=1 空跑且仍用双缓冲，不存在以单缓冲承载空 tensor 的场景）
  *
  * 计算链（VF 内 fp32 寄存器）：
  *   ① denom   = acc_mask + epsilon      (Adds)
@@ -58,6 +59,23 @@ constexpr float kOne = 1.0f;
 // epsilon 默认兜底值（防除零）。运行期恒被 tilingData->epsilon 覆盖，此处仅为成员安全初值，
 // 与 host tiling DEFAULT_EPSILON / def.cpp attr 默认值（1e-12）保持一致。
 constexpr float kDefaultEpsilon = 1.0e-12f;
+// DataBlock 字节数（架构不变量：尾块按 DataBlock 粒度补齐）。
+constexpr int64_t kDataBlockBytes = 32;
+
+// 尾块 currentNum 非整向量时，DataCopyPad 只把 32B 块尾部补齐，而 LoadAlign 仍按整向量读取；
+// 故把 32B 补齐点之后到整向量边界的 lane 显式写 0，保证 LoadAlign 的读区全部已初始化。
+template <typename T>
+__aicore__ inline void InitTailLanes(const AscendC::LocalTensor<T>& buf, int64_t currentNum)
+{
+    const int64_t vecElemNum = AscendC::GetVecLen() / sizeof(float);
+    constexpr int64_t kBlockElemNum = kDataBlockBytes / static_cast<int64_t>(sizeof(T));
+    int64_t padBegin = (currentNum + kBlockElemNum - 1) / kBlockElemNum * kBlockElemNum;
+    int64_t padEnd = (currentNum + vecElemNum - 1) / vecElemNum * vecElemNum;
+    if (padEnd > padBegin) {
+        AscendC::Duplicate(buf[static_cast<uint32_t>(padBegin)], static_cast<T>(0),
+                           static_cast<int32_t>(padEnd - padBegin));
+    }
+}
 
 // __simd_vf__ 向量函数：逐 repeat 完成「归一化 + Alpha 合成」计算链。
 // dst / acc_face / acc_mask / max_mask 恒为 fp32；bg 按 BG_T 载入并按 dtype 分支处理：
@@ -154,9 +172,10 @@ __aicore__ inline void BlendFaceBgPartTwo<BG_T, BUFFER_MODE>::CopyIn(int64_t pro
     fp32Params.dstStride = 0;
     fp32Params.rsv = 0;
     int64_t elemOffset = progress * ubFormer_;
-    AscendC::DataCopyPad(accFaceLocal, accFaceGM[elemOffset], fp32Params, {false, 0, 0, static_cast<float>(0)});
-    AscendC::DataCopyPad(accMaskLocal, accMaskGM[elemOffset], fp32Params, {false, 0, 0, static_cast<float>(0)});
-    AscendC::DataCopyPad(maxMaskLocal, maxMaskGM[elemOffset], fp32Params, {false, 0, 0, static_cast<float>(0)});
+    // isPad=true：把不足 32B 的尾块以 0 补齐，配合 InitTailLanes 使整向量读区均已被写
+    AscendC::DataCopyPad(accFaceLocal, accFaceGM[elemOffset], fp32Params, {true, 0, 0, static_cast<float>(0)});
+    AscendC::DataCopyPad(accMaskLocal, accMaskGM[elemOffset], fp32Params, {true, 0, 0, static_cast<float>(0)});
+    AscendC::DataCopyPad(maxMaskLocal, maxMaskGM[elemOffset], fp32Params, {true, 0, 0, static_cast<float>(0)});
 
     AscendC::DataCopyExtParams bgParams;
     bgParams.blockCount = 1;
@@ -164,7 +183,12 @@ __aicore__ inline void BlendFaceBgPartTwo<BG_T, BUFFER_MODE>::CopyIn(int64_t pro
     bgParams.srcStride = 0;
     bgParams.dstStride = 0;
     bgParams.rsv = 0;
-    AscendC::DataCopyPad(bgLocal, bgImgGM[elemOffset], bgParams, {false, 0, 0, static_cast<BG_T>(0)});
+    AscendC::DataCopyPad(bgLocal, bgImgGM[elemOffset], bgParams, {true, 0, 0, static_cast<BG_T>(0)});
+
+    InitTailLanes(accFaceLocal, currentNum);
+    InitTailLanes(accMaskLocal, currentNum);
+    InitTailLanes(maxMaskLocal, currentNum);
+    InitTailLanes(bgLocal, currentNum);
 
     inQueueAccFace.EnQue(accFaceLocal);
     inQueueAccMask.EnQue(accMaskLocal);
@@ -220,8 +244,10 @@ __simd_vf__ inline void BlendVF(__ubuf__ float* dstAddr, __ubuf__ float* accFace
     AscendC::Reg::RegTensor<float> accFaceReg, accMaskReg, maxMaskReg, bgF32Reg;
     AscendC::Reg::RegTensor<float> denomReg, fusionReg, bgWeightReg, t1Reg, t2Reg, fusedReg;
     AscendC::Reg::MaskReg mask;
+    // remain 随 UpdateMask 逐 repeat 递减，尾 repeat 掩码只覆盖剩余元素（非总数）
+    uint32_t remain = count;
     for (uint16_t i = 0; i < repeatTimes; ++i) {
-        mask = AscendC::Reg::UpdateMask<float>(count);
+        mask = AscendC::Reg::UpdateMask<float>(remain);
         uint32_t off = i * oneRepeatSize;
 
         // 载入 3 路 fp32（DIST_NORM，连续对齐）
